@@ -27,6 +27,10 @@ const inboundCacheTTL = 30 * time.Second
 // The implementation must send any response via conn before returning.
 type Handler func(conn *Conn, addr *net.UDPAddr, hdr message.Header, raw []byte)
 
+// ErrNoResponse is returned by Send when the peer did not answer any of the
+// N3-REQUESTS attempts.
+var ErrNoResponse = errors.New("no response")
+
 // retransmitKey identifies an inbound request for retransmission handling.
 type retransmitKey struct {
 	addr    string // "ip:port"
@@ -428,7 +432,7 @@ func (c *Conn) SendWithPiggybacks(ctx context.Context, addr *net.UDPAddr, raw []
 			// retransmit
 		}
 	}
-	return nil, nil, fmt.Errorf("GTPv2-C: no response after %d attempts (seq=%d)", c.n3, reqHdr.SequenceNumber)
+	return nil, nil, fmt.Errorf("GTPv2-C: %w after %d attempts (seq=%d)", ErrNoResponse, c.n3, reqHdr.SequenceNumber)
 }
 
 // Reply sends a response to addr and caches it for inbound retransmit detection

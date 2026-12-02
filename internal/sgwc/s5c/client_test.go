@@ -1,12 +1,16 @@
 package s5c
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"testing"
 
 	"vectorcore-sgw/internal/gtpv2/ie"
 	"vectorcore-sgw/internal/gtpv2/message"
+	"vectorcore-sgw/internal/gtpv2/transport"
 	"vectorcore-sgw/internal/sgwc/bearer"
 	"vectorcore-sgw/internal/sgwc/peerhealth"
 	"vectorcore-sgw/internal/sgwc/session"
@@ -572,6 +576,59 @@ func TestBuildHandoverMBReq(t *testing.T) {
 			t.Fatal("Recovery IE missing")
 		}
 	})
+}
+
+func TestModifyBearerForHandoverOnTheWire(t *testing.T) {
+	// GTP-C is fixed to port 2123, so use a loopback address of our own.
+	pgw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 23, 101), Port: 2123})
+	if err != nil {
+		t.Skipf("cannot bind test PGW: %v", err)
+	}
+	defer pgw.Close() //nolint:errcheck
+	conn, err := transport.Listen("127.0.0.1:0", 2, 1, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go conn.Serve(ctx) //nolint:errcheck
+	c := &Client{conn: conn, log: slog.New(slog.DiscardHandler)}
+	sess := makeSession(0xCAFEBABE, 6)
+	sess.PGWControlFTEID.IPv4 = mustParseAddr("127.0.23.101")
+
+	got := make(chan *ie.IE, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, from, err := pgw.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		h, ies, err := message.Parse(buf[:n])
+		if err != nil {
+			return
+		}
+		got <- ie.FindFirst(ies, ie.TypeIndication)
+		resp, _ := message.Marshal(message.Header{Version: 2, HasTEID: true,
+			MessageType: message.MsgTypeModifyBearerResponse, SequenceNumber: h.SequenceNumber},
+			[]*ie.IE{ie.NewCause(ie.CauseNoResourcesAvailable, 0, 0, 0, nil)})
+		_, _ = pgw.WriteToUDP(resp, from)
+	}()
+	cause, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20, 0x10), []uint8{6}, nil)
+	if err != nil || cause != ie.CauseNoResourcesAvailable {
+		t.Fatalf("cause = %d, err = %v; want the PGW cause", cause, err)
+	}
+	if ind := <-got; !ind.HasHI() || !ind.HasCRSI() {
+		t.Fatalf("Indication on the wire = %+v; want HI and CRSI", ind)
+	}
+
+	// The PGW now stays silent.
+	if _, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20), []uint8{6}, nil); !errors.Is(err, transport.ErrNoResponse) {
+		t.Fatalf("silent PGW: err = %v; want ErrNoResponse", err)
+	}
+	sess.PGWControlFTEID.TEID = 0
+	if _, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20), []uint8{6}, nil); err == nil {
+		t.Fatal("no PGW binding: want an error")
+	}
 }
 
 func TestObservePeerRecordsPGWRecovery(t *testing.T) {

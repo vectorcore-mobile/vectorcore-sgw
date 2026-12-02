@@ -654,6 +654,15 @@ type fakeS5CClient struct {
 	deleteSessionFromS11Calls int
 	modifyBearerCalls         int
 	lastModifyBearer          *message.ModifyBearerRequest
+	handovers                 []fakeHandoverCall
+	handoverFn                func(ctx context.Context) (uint8, error) // nil: accept
+}
+
+type fakeHandoverCall struct {
+	sess       *session.SGWSession
+	indication *ie.IE
+	ebis       []uint8
+	reports    []*ie.IE
 }
 
 func (f *fakeS5CClient) PGWAddr(*message.CreateSessionRequest) (*net.UDPAddr, error) {
@@ -675,6 +684,13 @@ func (f *fakeS5CClient) DeleteSessionFromS11(context.Context, *session.SGWSessio
 func (f *fakeS5CClient) ModifyBearerFromS11(_ context.Context, _ *session.SGWSession, req *message.ModifyBearerRequest) (uint8, error) {
 	f.modifyBearerCalls++
 	f.lastModifyBearer = req
+	return ie.CauseRequestAccepted, nil
+}
+func (f *fakeS5CClient) ModifyBearerForHandover(ctx context.Context, sess *session.SGWSession, ind *ie.IE, ebis []uint8, reports []*ie.IE) (uint8, error) {
+	f.handovers = append(f.handovers, fakeHandoverCall{sess, ind, ebis, reports})
+	if f.handoverFn != nil {
+		return f.handoverFn(ctx)
+	}
 	return ie.CauseRequestAccepted, nil
 }
 func (f *fakeS5CClient) ReplyToPGW(_ *net.UDPAddr, raw []byte) error {

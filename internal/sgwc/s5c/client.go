@@ -296,6 +296,24 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 		return ie.CauseRequestAccepted, nil
 	}
 
+	return c.modifyBearer(ctx, sess, false, len(req.SecondaryRATUsageDataReports), func(seq uint32, recIE *ie.IE) ([]byte, error) {
+		return buildMBReq(sess, req, seq, recIE)
+	})
+}
+
+// ModifyBearerForHandover tells the PGW to switch downlink of a PDN connection
+// from non-3GPP access to the SGW, and returns the PGW's cause. modifiedEBIs are
+// the EBIs whose PFCP update succeeded; reports may be empty.
+func (c *Client) ModifyBearerForHandover(ctx context.Context, sess *session.SGWSession, s11Indication *ie.IE, modifiedEBIs []uint8, reports []*ie.IE) (uint8, error) {
+	if sess.PGWControlFTEID.TEID == 0 {
+		return 0, fmt.Errorf("session %s has no PGW S5/S8-C binding", sess.SessionID)
+	}
+	return c.modifyBearer(ctx, sess, true, len(reports), func(seq uint32, recIE *ie.IE) ([]byte, error) {
+		return buildHandoverMBReq(sess, s11Indication, modifiedEBIs, reports, seq, recIE)
+	})
+}
+
+func (c *Client) modifyBearer(ctx context.Context, sess *session.SGWSession, handover bool, reports int, build func(seq uint32, recIE *ie.IE) ([]byte, error)) (uint8, error) {
 	pgwIP4 := sess.PGWControlFTEID.IPv4.As4()
 	pgwAddr := &net.UDPAddr{
 		IP:   pgwIP4[:],
@@ -303,7 +321,7 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 	}
 	seq := c.conn.AllocSeq()
 	recIE := c.maybeRecoveryIE(pgwAddr)
-	raw, err := buildMBReq(sess, req, seq, recIE)
+	raw, err := build(seq, recIE)
 	if err != nil {
 		return 0, fmt.Errorf("build S5/S8-C MBReq: %w", err)
 	}
@@ -312,7 +330,8 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 		"pgw", pgwAddr,
 		"pgw_s5c_teid", fmt.Sprintf("0x%08X", sess.PGWControlFTEID.TEID),
 		"seq", seq,
-		"secondary_rat_reports", len(req.SecondaryRATUsageDataReports),
+		"handover_indication", handover,
+		"secondary_rat_reports", reports,
 	)
 
 	respRaw, err := c.conn.Send(ctx, pgwAddr, raw)
