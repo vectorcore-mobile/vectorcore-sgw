@@ -410,9 +410,9 @@ func (s *SGWSession) ClearENBFTEIDs() {
 }
 
 // InvalidatePFCPBinding clears PFCP state learned from an SGW-U that has
-// restarted or lost its association. TS 29.244 Rel-15 §6.2.2 heartbeat
-// liveness and §7.4.2 Recovery Time Stamp changes mean the peer PFCP context
-// is no longer safe to reuse; SGW-U allocated F-TEIDs must not be advertised.
+// restarted. A TS 29.244 Rel-15 §7.4.2 Recovery Time Stamp change means the peer
+// PFCP context is gone; SGW-U allocated F-TEIDs must not be advertised. Lost
+// heartbeats alone do not call for this.
 func (s *SGWSession) InvalidatePFCPBinding() bool {
 	s.mu.Lock()
 	hadPFCP := s.PFCP.Established || s.PFCP.LocalFSEID.SEID != 0 || s.PFCP.SGWUFSEID.SEID != 0

@@ -383,22 +383,10 @@ func main() {
 	metrics.NewBearerInactivityMetrics(metricsSrv.Registry(), bearerInactivityReporter)
 	pfcpClient.SetPeerStateCallback(func(peerName, peerAddr string, state pfcpclient.PeerState) {
 		pfcpMetrics.OnPeerStateChange(peerName, peerAddr, string(state))
-		if state == pfcpclient.PeerStateDown {
-			invalidated := sessions.InvalidatePFCPBindingsForPeer(peerName, peerAddr)
-			logger.Warn("PFCP peer down; invalidated stale SGW-U session bindings",
-				"peer", peerName,
-				"addr", peerAddr,
-				"sessions", invalidated)
-		}
+		onPFCPPeerState(logger.Logger, peerName, peerAddr, state)
 	})
 	pfcpClient.SetPeerRestartCallback(func(peerName, peerAddr string, oldTS, newTS uint32) {
-		invalidated := sessions.InvalidatePFCPBindingsForPeer(peerName, peerAddr)
-		logger.Warn("PFCP peer restart detected; invalidated stale SGW-U session bindings",
-			"peer", peerName,
-			"addr", peerAddr,
-			"old_recovery_ts", oldTS,
-			"new_recovery_ts", newTS,
-			"sessions", invalidated)
+		onPFCPPeerRestart(logger.Logger, sessions, peerName, peerAddr, oldTS, newTS)
 	})
 
 	apiSrv := api.NewServer(cfg.API.Listen, api.BuildInfo{Component: "SGW-C", Version: version, BuildDate: buildDate}, logger.Logger)
