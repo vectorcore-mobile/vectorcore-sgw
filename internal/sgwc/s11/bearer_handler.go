@@ -675,9 +675,6 @@ func (h *Handler) completeCreateBearerFromS11Response(pending *pendingS11CreateB
 // ── Create Bearer ─────────────────────────────────────────────────────────────
 
 func (h *Handler) handleCreateBearer(pgwAddr *net.UDPAddr, hdr message.Header, raw []byte) {
-	opCtx, cancelOp := h.operationContext()
-	defer cancelOp()
-
 	cbReq, err := message.ParseCreateBearerRequest(raw)
 	if err != nil {
 		h.log.Warn("S5C: Create Bearer Request invalid", "from", pgwAddr, "error", err)
@@ -727,6 +724,15 @@ func (h *Handler) handleCreateBearer(pgwAddr *net.UDPAddr, hdr message.Header, r
 		h.replyCreateBearerRetryGuardFailure(pgwAddr, hdr, cbReq, sess, failure)
 		return
 	}
+	if h.waitForHandover(sess, hdr.SequenceNumber, lbi) && h.sessions.FindByS5CTEID(hdr.TEID) != sess {
+		h.log.Warn("S5C: Create Bearer Request — session removed while waiting for handover",
+			"session_id", sess.SessionID, "seq", hdr.SequenceNumber)
+		h.replyBearerError(pgwAddr, hdr, message.MsgTypeCreateBearerResponse, sess.PGWControlFTEID.TEID, ie.CauseContextNotFound)
+		return
+	}
+	// Started after the wait so waiting does not use up the operation's time.
+	opCtx, cancelOp := h.operationContext()
+	defer cancelOp()
 	activeProc, ok := h.beginProcedure(sess, pgwProcedureRequest(collision.ProcedureCreateBearer, pgwAddr, hdr.TEID, hdr.SequenceNumber, []uint8{lbi}))
 	if !ok {
 		h.replyBearerError(pgwAddr, hdr, message.MsgTypeCreateBearerResponse, sess.PGWControlFTEID.TEID, ie.CauseRequestRejected)

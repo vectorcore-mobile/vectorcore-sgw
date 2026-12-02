@@ -51,6 +51,8 @@ type Handler struct {
 	cbS11          map[s11CreateBearerResponseKey]*pendingS11CreateBearer
 	cbProcFailures map[createBearerProcedureKey]*createBearerProcedureFailure
 
+	handovers handoverGates
+
 	dbCmdMu sync.Mutex
 	dbCmds  map[deleteBearerCommandPendingKey]deleteBearerCommandPending
 }
@@ -1087,6 +1089,11 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 	}
 	mmeTEID := defaultSess.MMEControlFTEID.TEID
 	mbEBIs := bearerContextEBIs(req.BearerContexts)
+	if req.Indication.HasHI() {
+		// Deferred first so it runs last: after the response is sent and the
+		// procedure is finished.
+		defer h.handovers.hold(h.sessionsOwningEBIs(hdr.TEID, mbEBIs, defaultSess))()
+	}
 	mbProc, ok := h.beginProcedure(defaultSess, mmeProcedureRequest(collision.ProcedureModifyBearer, addr, hdr.TEID, hdr.SequenceNumber, mbEBIs))
 	if !ok {
 		resp, _ := message.MarshalModifyBearerResponse(req, mmeTEID, ie.CauseRequestRejected)
