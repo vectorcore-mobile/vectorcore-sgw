@@ -422,7 +422,8 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	report := ie.NewSecondaryRATUsageDataReport([]byte{0x01, 0x06, 0x00, 0xaa, 0xbb})
 	req := &message.ModifyBearerRequest{
 		BearerContexts: []*ie.IE{
-			ie.NewBearerContext(0, ie.NewEBI(6)),
+			ie.NewBearerContext(0, ie.NewEBI(6),
+				ie.NewFTEID(0, ie.IFTypeS1UENB, 0xA0B0C0D0, netip.MustParseAddr("192.0.2.88"))),
 		},
 		SecondaryRATUsageDataReports: []*ie.IE{report},
 		Indication:                   &ie.IE{Type: ie.TypeIndication, Value: []byte{0x80}},
@@ -446,8 +447,8 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	if h.SequenceNumber != 0x123456 {
 		t.Fatalf("SequenceNumber = 0x%06X; want 0x123456", h.SequenceNumber)
 	}
-	if ie.FindInstance(ies, ie.TypeBearerContext, 0) == nil {
-		t.Fatal("Bearer Context from S11 MBReq not forwarded")
+	if ie.FindFirst(ies, ie.TypeBearerContext) != nil {
+		t.Fatal("report-only S5/S8 MBReq must not carry Bearer Contexts (Table 7.2.7-1)")
 	}
 	gotReport := ie.FindFirst(ies, ie.TypeSecondaryRATUsageDataReport)
 	if gotReport == nil {

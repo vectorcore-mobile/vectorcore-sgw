@@ -615,8 +615,11 @@ func buildCSReq(s11req *message.CreateSessionRequest, sgwS5CTEID uint32, sgwIP n
 }
 
 // buildMBReq constructs a Modify Bearer Request for S5/S8-C. Phase 3 uses this
-// for Rel-15 Secondary RAT Usage Data Report forwarding while preserving bearer
-// contexts supplied by the MME.
+// for Rel-15 Secondary RAT Usage Data Report forwarding.
+//
+// The S11 Bearer Contexts are not copied: they carry the S1 eNodeB F-TEID, which
+// is S11-only (TS 29.274 Table 7.2.7-2), and Table 7.2.7-1 excludes Bearer
+// Contexts on S5/S8 for procedures without an SGW change.
 func buildMBReq(sess *session.SGWSession, req *message.ModifyBearerRequest, seq uint32, recIE *ie.IE) ([]byte, error) {
 	hdr := message.Header{
 		Version:        2,
@@ -625,8 +628,7 @@ func buildMBReq(sess *session.SGWSession, req *message.ModifyBearerRequest, seq 
 		TEID:           sess.PGWControlFTEID.TEID,
 		SequenceNumber: seq,
 	}
-	ies := make([]*ie.IE, 0, len(req.BearerContexts)+len(req.SecondaryRATUsageDataReports)+2)
-	ies = append(ies, req.BearerContexts...)
+	ies := make([]*ie.IE, 0, len(req.SecondaryRATUsageDataReports)+2)
 	ies = append(ies, req.SecondaryRATUsageDataReports...)
 	if req.Indication != nil {
 		ies = append(ies, req.Indication)
