@@ -1187,6 +1187,101 @@ func TestBeginProcedureBlocksDownPGWWhenConfigured(t *testing.T) {
 	}
 }
 
+type fakeNSAMetrics struct {
+	forwardedCauses []uint8
+	forwardedCount  int
+}
+
+func (f *fakeNSAMetrics) OnSecondaryRATUsageReportsCaptured(string, string, int) {}
+func (f *fakeNSAMetrics) OnSecondaryRATUsageReportsForwarded(_ string, cause uint8, count int) {
+	f.forwardedCauses = append(f.forwardedCauses, cause)
+	f.forwardedCount += count
+}
+
+func TestModifyBearerCountsForwardedReportsOnlyWhenSent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		pgwDown bool
+	}{
+		{"PGW reachable: sent and counted", false},
+		{"PGW down and blocked: not sent, not counted", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := session.NewManager()
+			sess, _, err := mgr.Create(session.CreateParams{
+				IMSI:            "311435000070570",
+				APN:             "ims",
+				RATType:         ie.RATTypeEUTRAN,
+				MMEControlFTEID: session.FTEID{TEID: 0x11223344, IPv4: netip.MustParseAddr("127.0.0.1")},
+				DefaultEBI:      6,
+			})
+			if err != nil {
+				t.Fatalf("Create session: %v", err)
+			}
+			sess.PGWControlFTEID = session.FTEID{TEID: 0x80190008, IPv4: netip.MustParseAddr("192.0.2.10")}
+
+			cfg := sgwcconfig.Default()
+			cfg.GTPC.NSADCNR.Enabled = true
+			cfg.GTPC.NSADCNR.ForwardSecondaryRATUsageReports = true
+			cfg.GTPC.PGWFailure.BlockNewProceduresToDownPGW = true
+			peers := peerhealth.NewTable(slog.New(slog.DiscardHandler))
+			pgw := &net.UDPAddr{IP: net.ParseIP("192.0.2.10"), Port: 2123}
+			peers.Observe(peerhealth.RolePGW, pgw, message.MsgTypeModifyBearerResponse, 1, nil)
+			if tc.pgwDown {
+				for seq := uint32(2); seq <= 4; seq++ {
+					peers.MarkEchoTimeout(peerhealth.RolePGW, pgw.String(), seq, peerhealth.ProbeConfig{
+						SuspectAfterMissed: 2,
+						DownAfterMissed:    3,
+						DegradedRTT:        500 * time.Millisecond,
+					})
+				}
+			}
+
+			conn, err := transport.Listen("127.0.0.1:0", 1, 1, slog.Default())
+			if err != nil {
+				t.Fatalf("Listen: %v", err)
+			}
+			defer conn.Close() //nolint:errcheck
+			s5 := &fakeS5CClient{}
+			metrics := &fakeNSAMetrics{}
+			h := &Handler{
+				cfg:              cfg,
+				log:              slog.New(slog.DiscardHandler),
+				sessions:         mgr,
+				s5c:              s5,
+				pfcp:             &fakePFCPClient{},
+				recovery:         recovery.New(0),
+				peerHealth:       peers,
+				nsaMetrics:       metrics,
+				collisionMode:    collision.ModeStrict,
+				collisionTimeout: collision.DefaultActiveProcedureTimeout,
+			}
+			hdr := message.Header{
+				Version:        2,
+				HasTEID:        true,
+				MessageType:    message.MsgTypeModifyBearerRequest,
+				TEID:           sess.SGWS11FTEID.TEID,
+				SequenceNumber: 0x20203,
+			}
+			report := ie.NewSecondaryRATUsageDataReport([]byte{0x01, 0x06, 0x00, 0xaa, 0xbb})
+			h.handleModifyBearerRequest(conn, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 2123}, hdr, []*ie.IE{report})
+
+			if tc.pgwDown {
+				if s5.modifyBearerCalls != 0 || len(metrics.forwardedCauses) != 0 {
+					t.Fatalf("S5 sends = %d, metric calls = %d; want 0 and 0", s5.modifyBearerCalls, len(metrics.forwardedCauses))
+				}
+				return
+			}
+			if s5.modifyBearerCalls != 1 {
+				t.Fatalf("S5 sends = %d; want 1", s5.modifyBearerCalls)
+			}
+			if len(metrics.forwardedCauses) != 1 || metrics.forwardedCauses[0] != ie.CauseRequestAccepted || metrics.forwardedCount != 1 {
+				t.Fatalf("metric causes = %v, count = %d; want one accepted report", metrics.forwardedCauses, metrics.forwardedCount)
+			}
+		})
+	}
+}
+
 func TestCaptureSecondaryRATUsageReportsUsesBearerOwner(t *testing.T) {
 	mgr := session.NewManager()
 	defaultSess, _, err := mgr.Create(session.CreateParams{

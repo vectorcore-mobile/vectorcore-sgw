@@ -1269,9 +1269,7 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 			if reportForwardCause == ie.CauseRequestAccepted {
 				reportForwardCause = ie.CauseSystemFailure
 			}
-			if h.nsaMetrics != nil {
-				h.nsaMetrics.OnSecondaryRATUsageReportsForwarded(reportForwardSess.APN, ie.CauseSystemFailure, len(req.SecondaryRATUsageDataReports))
-			}
+			// Blocked before sending: not counted as forwarded.
 			continue
 		}
 		cause, err := h.s5c.ModifyBearerFromS11(opCtx, reportForwardSess, req)
