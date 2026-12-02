@@ -1156,7 +1156,10 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 		if !sess.PFCP.Established || sess.PFCP.SGWUFSEID.SEID == 0 {
 			h.log.Warn("S11: Modify Bearer — PFCP binding unavailable; rejecting bearer update",
 				"session_id", sess.SessionID, "ebi", ebi)
-			results = append(results, mbResult{ebi: ebi, cause: ie.CauseSystemFailure})
+			// Nothing rebuilds a lost binding, so retries cannot succeed. Context Not
+			// Found makes the MME release and re-create the PDN connection; its Delete
+			// Session, or eviction on re-attach, removes this session.
+			results = append(results, mbResult{ebi: ebi, cause: ie.CauseContextNotFound})
 			continue
 		}
 
