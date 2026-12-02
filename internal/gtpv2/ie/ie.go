@@ -66,7 +66,8 @@ const (
 	// elsewhere in this codebase, so this was a latent wire-format bug, not yet triggered.
 	CausePreferredPDNTypeNotSupported uint8 = 83
 	CauseAllDynamicAddressesOccupied  uint8 = 84
-	CauseRequestRejected              uint8 = 94 // "Request rejected (reason not specified)"
+	CauseRequestRejected              uint8 = 94  // "Request rejected (reason not specified)"
+	CauseRemotePeerNotResponding      uint8 = 100 // "Remote peer not responding"
 	CauseConditionalIEMissing         uint8 = 103
 )
 
@@ -325,7 +326,29 @@ func NewIndication(flags ...uint8) *IE {
 	return &IE{Type: TypeIndication, Value: flags}
 }
 
+// Indication flag bits per TS 29.274 Figure 8.12-1.
+const (
+	IndicationHI   uint8 = 0x20 // octet 5 bit 6: Handover Indication
+	IndicationCRSI uint8 = 0x10 // octet 6 bit 5: Change Reporting Support Indication
+)
+
 // ── Decoders ────────────────────────────────────────────────────────────────
+
+// HasHI reports whether the Handover Indication flag is set. It is false for a
+// nil IE, another IE type, or an IE too short to carry the flag.
+func (ie *IE) HasHI() bool {
+	return ie.indicationFlag(0, IndicationHI)
+}
+
+// HasCRSI reports whether the Change Reporting Support Indication flag is set.
+// It is false for a nil IE, another IE type, or an IE too short to carry the flag.
+func (ie *IE) HasCRSI() bool {
+	return ie.indicationFlag(1, IndicationCRSI)
+}
+
+func (ie *IE) indicationFlag(octet int, mask uint8) bool {
+	return ie != nil && ie.Type == TypeIndication && octet < len(ie.Value) && ie.Value[octet]&mask != 0
+}
 
 // IMSI returns the IMSI string decoded from the IE value.
 func (ie *IE) IMSI() (string, error) {
