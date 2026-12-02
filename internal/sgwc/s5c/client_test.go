@@ -470,6 +470,110 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	}
 }
 
+func TestBuildHandoverMBReq(t *testing.T) {
+	const pgwTEID = 0xCAFEBABE
+	newSession := func() *session.SGWSession {
+		sess := makeSession(pgwTEID, 6)
+		sess.Bearers = map[uint8]*bearer.Bearer{
+			6: {EBI: 6, SGWS5UFTEID: bearer.FTEID{TEID: 0x1001, IPv4: mustParseAddr("192.0.2.6")},
+				ENBS1UFTEID: bearer.FTEID{TEID: 0xA0B0C0D0, IPv4: mustParseAddr("192.0.2.88")}},
+			7: {EBI: 7, SGWS5UFTEID: bearer.FTEID{TEID: 0x1002, IPv4: mustParseAddr("192.0.2.7")}},
+			8: {EBI: 8},
+		}
+		return sess
+	}
+	build := func(t *testing.T, ind *ie.IE, ebis []uint8, reports []*ie.IE, rec *ie.IE) (message.Header, []*ie.IE) {
+		t.Helper()
+		raw, err := buildHandoverMBReq(newSession(), ind, ebis, reports, 0x123456, rec)
+		if err != nil {
+			t.Fatalf("buildHandoverMBReq: %v", err)
+		}
+		h, ies, err := message.Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return h, ies
+	}
+
+	for _, tc := range []struct {
+		name string
+		in   *ie.IE
+		want []byte
+	}{
+		{"HI only", ie.NewIndication(0x20), []byte{0x20}},
+		{"HI and CRSI", ie.NewIndication(0x20, 0x10), []byte{0x20, 0x10}},
+		{"all S11 flags set", ie.NewIndication(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF), []byte{0x20, 0x10}},
+		{"all S11 flags except CRSI", ie.NewIndication(0xFF, 0xEF, 0xFF), []byte{0x20}},
+	} {
+		t.Run("Indication "+tc.name, func(t *testing.T) {
+			_, ies := build(t, tc.in, []uint8{6}, nil, nil)
+			ind := ie.FindFirst(ies, ie.TypeIndication)
+			if ind == nil || string(ind.Value) != string(tc.want) {
+				t.Fatalf("Indication = %+v; want value % X", ind, tc.want)
+			}
+		})
+	}
+
+	t.Run("header and only successful EBIs", func(t *testing.T) {
+		h, ies := build(t, ie.NewIndication(0x20), []uint8{6, 8, 15}, nil, nil)
+		if h.MessageType != message.MsgTypeModifyBearerRequest || h.TEID != pgwTEID || h.SequenceNumber != 0x123456 {
+			t.Fatalf("header = %+v; want MBReq to PGW TEID 0x%08X", h, uint32(pgwTEID))
+		}
+		var got []uint8
+		for _, i := range ies {
+			if i.Type != ie.TypeBearerContext {
+				continue
+			}
+			children, err := i.ChildIEs()
+			if err != nil {
+				t.Fatalf("ChildIEs: %v", err)
+			}
+			ebi, err := ie.FindFirst(children, ie.TypeEBI).EBIValue()
+			if err != nil {
+				t.Fatalf("EBIValue: %v", err)
+			}
+			got = append(got, ebi)
+			if ie.FindInstance(children, ie.TypeFTEID, 0) != nil {
+				t.Errorf("EBI %d carries the S1 eNodeB F-TEID (instance 0)", ebi)
+			}
+			fteid := ie.FindInstance(children, ie.TypeFTEID, 1)
+			if ebi == 8 {
+				if fteid != nil {
+					t.Error("EBI 8 has no S5/S8-U F-TEID but one was sent")
+				}
+				continue
+			}
+			if fteid == nil {
+				t.Fatalf("EBI %d: S5/S8-U SGW F-TEID (instance 1) missing", ebi)
+			}
+			f, err := fteid.FTEIDValue()
+			if err != nil || f.IntfType != ie.IFTypeS5S8USGW || f.TEID != 0x1001 || f.IPv4 != mustParseAddr("192.0.2.6") {
+				t.Fatalf("EBI %d F-TEID = %+v, err %v", ebi, f, err)
+			}
+		}
+		if string(got) != string([]uint8{6, 8}) {
+			t.Fatalf("bearer context EBIs = %v; want [6 8]", got)
+		}
+		for _, typ := range []uint8{ie.TypeFTEID, ie.TypeSecondaryRATUsageDataReport, ie.TypeRecovery} {
+			if ie.FindFirst(ies, typ) != nil {
+				t.Errorf("unexpected IE type %d", typ)
+			}
+		}
+	})
+
+	t.Run("reports and Recovery", func(t *testing.T) {
+		report := ie.NewSecondaryRATUsageDataReport([]byte{0x01, 0x06})
+		_, ies := build(t, ie.NewIndication(0x20), []uint8{6}, []*ie.IE{report}, ie.NewRecovery(7))
+		got := ie.FindFirst(ies, ie.TypeSecondaryRATUsageDataReport)
+		if got == nil || string(got.Value) != string(report.Value) {
+			t.Fatalf("report = %+v; want forwarded unchanged", got)
+		}
+		if ie.FindFirst(ies, ie.TypeRecovery) == nil {
+			t.Fatal("Recovery IE missing")
+		}
+	})
+}
+
 func TestObservePeerRecordsPGWRecovery(t *testing.T) {
 	table := peerhealth.NewTable(nil)
 	c := &Client{peers: table}

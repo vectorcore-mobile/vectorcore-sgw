@@ -639,6 +639,48 @@ func buildMBReq(sess *session.SGWSession, req *message.ModifyBearerRequest, seq 
 	return message.Marshal(hdr, ies)
 }
 
+// buildHandoverMBReq constructs the S5/S8-C Modify Bearer Request that tells the
+// PGW to switch downlink from non-3GPP access to the SGW (TS 23.401 §5.3.2.1 step
+// 23a, §5.10.2 step 13a).
+//
+//   - Indication is built fresh: HI, plus CRSI if the MME set it. Other S11 flags
+//     are not passed on.
+//   - modifiedEBIs are the EBIs whose PFCP update succeeded. Those owned by sess
+//     get a Bearer Context with EBI and, if allocated, the S5/S8-U SGW F-TEID
+//     (instance 1, Table 7.2.7-2). The S1 eNodeB F-TEID is S11-only and not sent.
+//   - reports are the Secondary RAT Usage Data Reports to forward, if any.
+func buildHandoverMBReq(sess *session.SGWSession, s11Indication *ie.IE, modifiedEBIs []uint8, reports []*ie.IE, seq uint32, recIE *ie.IE) ([]byte, error) {
+	hdr := message.Header{
+		Version:        2,
+		HasTEID:        true,
+		MessageType:    message.MsgTypeModifyBearerRequest,
+		TEID:           sess.PGWControlFTEID.TEID,
+		SequenceNumber: seq,
+	}
+	flags := []uint8{ie.IndicationHI}
+	if s11Indication.HasCRSI() {
+		flags = append(flags, ie.IndicationCRSI)
+	}
+	ies := make([]*ie.IE, 0, len(modifiedEBIs)+len(reports)+2)
+	ies = append(ies, ie.NewIndication(flags...))
+	for _, ebi := range modifiedEBIs {
+		b := sess.GetBearer(ebi)
+		if b == nil {
+			continue
+		}
+		children := []*ie.IE{ie.NewEBI(ebi)}
+		if b.SGWS5UFTEID.TEID != 0 && b.SGWS5UFTEID.IPv4.IsValid() {
+			children = append(children, ie.NewFTEID(1, ie.IFTypeS5S8USGW, b.SGWS5UFTEID.TEID, b.SGWS5UFTEID.IPv4))
+		}
+		ies = append(ies, ie.NewBearerContext(0, children...))
+	}
+	ies = append(ies, reports...)
+	if recIE != nil {
+		ies = append(ies, recIE)
+	}
+	return message.Marshal(hdr, ies)
+}
+
 type causeDescription struct {
 	CauseText           string
 	OffendingIEType     uint8
