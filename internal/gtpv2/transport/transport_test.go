@@ -3,6 +3,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -534,4 +535,25 @@ func readUDPTest(t *testing.T, conn *net.UDPConn) []byte {
 		t.Fatalf("ReadFromUDP: %v", err)
 	}
 	return append([]byte{}, buf[:n]...)
+}
+
+func TestSendReturnsErrNoResponseWhenPeerIsSilent(t *testing.T) {
+	conn, err := Listen("127.0.0.1:0", 1, 1, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	raw, err := message.Marshal(message.Header{Version: 2, HasTEID: true,
+		MessageType: message.MsgTypeModifyBearerRequest, SequenceNumber: conn.AllocSeq()}, nil)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if _, err := conn.Send(context.Background(), peer.LocalAddr().(*net.UDPAddr), raw); !errors.Is(err, ErrNoResponse) {
+		t.Fatalf("Send error = %v; want ErrNoResponse", err)
+	}
 }

@@ -1,12 +1,16 @@
 package s5c
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"net"
 	"net/netip"
 	"testing"
 
 	"vectorcore-sgw/internal/gtpv2/ie"
 	"vectorcore-sgw/internal/gtpv2/message"
+	"vectorcore-sgw/internal/gtpv2/transport"
 	"vectorcore-sgw/internal/sgwc/bearer"
 	"vectorcore-sgw/internal/sgwc/peerhealth"
 	"vectorcore-sgw/internal/sgwc/session"
@@ -422,7 +426,8 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	report := ie.NewSecondaryRATUsageDataReport([]byte{0x01, 0x06, 0x00, 0xaa, 0xbb})
 	req := &message.ModifyBearerRequest{
 		BearerContexts: []*ie.IE{
-			ie.NewBearerContext(0, ie.NewEBI(6)),
+			ie.NewBearerContext(0, ie.NewEBI(6),
+				ie.NewFTEID(0, ie.IFTypeS1UENB, 0xA0B0C0D0, netip.MustParseAddr("192.0.2.88"))),
 		},
 		SecondaryRATUsageDataReports: []*ie.IE{report},
 		Indication:                   &ie.IE{Type: ie.TypeIndication, Value: []byte{0x80}},
@@ -446,8 +451,8 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	if h.SequenceNumber != 0x123456 {
 		t.Fatalf("SequenceNumber = 0x%06X; want 0x123456", h.SequenceNumber)
 	}
-	if ie.FindInstance(ies, ie.TypeBearerContext, 0) == nil {
-		t.Fatal("Bearer Context from S11 MBReq not forwarded")
+	if ie.FindFirst(ies, ie.TypeBearerContext) != nil {
+		t.Fatal("report-only S5/S8 MBReq must not carry Bearer Contexts (Table 7.2.7-1)")
 	}
 	gotReport := ie.FindFirst(ies, ie.TypeSecondaryRATUsageDataReport)
 	if gotReport == nil {
@@ -466,6 +471,163 @@ func TestBuildMBReqForwardsSecondaryRATUsageDataReports(t *testing.T) {
 	}
 	if ie.FindFirst(ies, ie.TypeRecovery) == nil {
 		t.Fatal("Recovery IE not included")
+	}
+}
+
+func TestBuildHandoverMBReq(t *testing.T) {
+	const pgwTEID = 0xCAFEBABE
+	newSession := func() *session.SGWSession {
+		sess := makeSession(pgwTEID, 6)
+		sess.Bearers = map[uint8]*bearer.Bearer{
+			6: {EBI: 6, SGWS5UFTEID: bearer.FTEID{TEID: 0x1001, IPv4: mustParseAddr("192.0.2.6")},
+				ENBS1UFTEID: bearer.FTEID{TEID: 0xA0B0C0D0, IPv4: mustParseAddr("192.0.2.88")}},
+			7: {EBI: 7, SGWS5UFTEID: bearer.FTEID{TEID: 0x1002, IPv4: mustParseAddr("192.0.2.7")}},
+			8: {EBI: 8},
+		}
+		return sess
+	}
+	build := func(t *testing.T, ind *ie.IE, ebis []uint8, reports []*ie.IE, rec *ie.IE) (message.Header, []*ie.IE) {
+		t.Helper()
+		raw, err := buildHandoverMBReq(newSession(), ind, ebis, reports, 0x123456, rec)
+		if err != nil {
+			t.Fatalf("buildHandoverMBReq: %v", err)
+		}
+		h, ies, err := message.Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		return h, ies
+	}
+
+	for _, tc := range []struct {
+		name string
+		in   *ie.IE
+		want []byte
+	}{
+		{"HI only", ie.NewIndication(0x20), []byte{0x20}},
+		{"HI and CRSI", ie.NewIndication(0x20, 0x10), []byte{0x20, 0x10}},
+		{"all S11 flags set", ie.NewIndication(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF), []byte{0x20, 0x10}},
+		{"all S11 flags except CRSI", ie.NewIndication(0xFF, 0xEF, 0xFF), []byte{0x20}},
+	} {
+		t.Run("Indication "+tc.name, func(t *testing.T) {
+			_, ies := build(t, tc.in, []uint8{6}, nil, nil)
+			ind := ie.FindFirst(ies, ie.TypeIndication)
+			if ind == nil || string(ind.Value) != string(tc.want) {
+				t.Fatalf("Indication = %+v; want value % X", ind, tc.want)
+			}
+		})
+	}
+
+	t.Run("header and only successful EBIs", func(t *testing.T) {
+		h, ies := build(t, ie.NewIndication(0x20), []uint8{6, 8, 15}, nil, nil)
+		if h.MessageType != message.MsgTypeModifyBearerRequest || h.TEID != pgwTEID || h.SequenceNumber != 0x123456 {
+			t.Fatalf("header = %+v; want MBReq to PGW TEID 0x%08X", h, uint32(pgwTEID))
+		}
+		var got []uint8
+		for _, i := range ies {
+			if i.Type != ie.TypeBearerContext {
+				continue
+			}
+			children, err := i.ChildIEs()
+			if err != nil {
+				t.Fatalf("ChildIEs: %v", err)
+			}
+			ebi, err := ie.FindFirst(children, ie.TypeEBI).EBIValue()
+			if err != nil {
+				t.Fatalf("EBIValue: %v", err)
+			}
+			got = append(got, ebi)
+			if ie.FindInstance(children, ie.TypeFTEID, 0) != nil {
+				t.Errorf("EBI %d carries the S1 eNodeB F-TEID (instance 0)", ebi)
+			}
+			fteid := ie.FindInstance(children, ie.TypeFTEID, 1)
+			if ebi == 8 {
+				if fteid != nil {
+					t.Error("EBI 8 has no S5/S8-U F-TEID but one was sent")
+				}
+				continue
+			}
+			if fteid == nil {
+				t.Fatalf("EBI %d: S5/S8-U SGW F-TEID (instance 1) missing", ebi)
+			}
+			f, err := fteid.FTEIDValue()
+			if err != nil || f.IntfType != ie.IFTypeS5S8USGW || f.TEID != 0x1001 || f.IPv4 != mustParseAddr("192.0.2.6") {
+				t.Fatalf("EBI %d F-TEID = %+v, err %v", ebi, f, err)
+			}
+		}
+		if string(got) != string([]uint8{6, 8}) {
+			t.Fatalf("bearer context EBIs = %v; want [6 8]", got)
+		}
+		for _, typ := range []uint8{ie.TypeFTEID, ie.TypeSecondaryRATUsageDataReport, ie.TypeRecovery} {
+			if ie.FindFirst(ies, typ) != nil {
+				t.Errorf("unexpected IE type %d", typ)
+			}
+		}
+	})
+
+	t.Run("reports and Recovery", func(t *testing.T) {
+		report := ie.NewSecondaryRATUsageDataReport([]byte{0x01, 0x06})
+		_, ies := build(t, ie.NewIndication(0x20), []uint8{6}, []*ie.IE{report}, ie.NewRecovery(7))
+		got := ie.FindFirst(ies, ie.TypeSecondaryRATUsageDataReport)
+		if got == nil || string(got.Value) != string(report.Value) {
+			t.Fatalf("report = %+v; want forwarded unchanged", got)
+		}
+		if ie.FindFirst(ies, ie.TypeRecovery) == nil {
+			t.Fatal("Recovery IE missing")
+		}
+	})
+}
+
+func TestModifyBearerForHandoverOnTheWire(t *testing.T) {
+	// GTP-C is fixed to port 2123, so use a loopback address of our own.
+	pgw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 23, 101), Port: 2123})
+	if err != nil {
+		t.Skipf("cannot bind test PGW: %v", err)
+	}
+	defer pgw.Close() //nolint:errcheck
+	conn, err := transport.Listen("127.0.0.1:0", 2, 1, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go conn.Serve(ctx) //nolint:errcheck
+	c := &Client{conn: conn, log: slog.New(slog.DiscardHandler)}
+	sess := makeSession(0xCAFEBABE, 6)
+	sess.PGWControlFTEID.IPv4 = mustParseAddr("127.0.23.101")
+
+	got := make(chan *ie.IE, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, from, err := pgw.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		h, ies, err := message.Parse(buf[:n])
+		if err != nil {
+			return
+		}
+		got <- ie.FindFirst(ies, ie.TypeIndication)
+		resp, _ := message.Marshal(message.Header{Version: 2, HasTEID: true,
+			MessageType: message.MsgTypeModifyBearerResponse, SequenceNumber: h.SequenceNumber},
+			[]*ie.IE{ie.NewCause(ie.CauseNoResourcesAvailable, 0, 0, 0, nil)})
+		_, _ = pgw.WriteToUDP(resp, from)
+	}()
+	cause, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20, 0x10), []uint8{6}, nil)
+	if err != nil || cause != ie.CauseNoResourcesAvailable {
+		t.Fatalf("cause = %d, err = %v; want the PGW cause", cause, err)
+	}
+	if ind := <-got; !ind.HasHI() || !ind.HasCRSI() {
+		t.Fatalf("Indication on the wire = %+v; want HI and CRSI", ind)
+	}
+
+	// The PGW now stays silent.
+	if _, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20), []uint8{6}, nil); !errors.Is(err, transport.ErrNoResponse) {
+		t.Fatalf("silent PGW: err = %v; want ErrNoResponse", err)
+	}
+	sess.PGWControlFTEID.TEID = 0
+	if _, err := c.ModifyBearerForHandover(ctx, sess, ie.NewIndication(0x20), []uint8{6}, nil); err == nil {
+		t.Fatal("no PGW binding: want an error")
 	}
 }
 

@@ -302,3 +302,36 @@ func FuzzParseIEs(f *testing.F) {
 		_, _ = ie.ParseIEs(b)
 	})
 }
+
+func TestIndicationHIAndCRSI(t *testing.T) {
+	tests := []struct {
+		name     string
+		ie       *ie.IE
+		hi, crsi bool
+	}{
+		{"nil", nil, false, false},
+		{"empty", ie.NewIndication(), false, false},
+		{"HI only", ie.NewIndication(0x20), true, false},
+		{"CRSI only", ie.NewIndication(0x00, 0x10), false, true},
+		{"HI and CRSI", ie.NewIndication(0x20, 0x10), true, true},
+		{"all except HI and CRSI", ie.NewIndication(0xDF, 0xEF), false, false},
+		{"CRSI bit in octet 5, HI bit in octet 6", ie.NewIndication(0x10, 0x20), false, false},
+		{"wrong IE type", &ie.IE{Type: ie.TypeCause, Value: []byte{0x20, 0x10}}, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.ie.HasHI(); got != tc.hi {
+				t.Errorf("HasHI() = %v; want %v", got, tc.hi)
+			}
+			if got := tc.ie.HasCRSI(); got != tc.crsi {
+				t.Errorf("HasCRSI() = %v; want %v", got, tc.crsi)
+			}
+		})
+	}
+}
+
+func TestCauseRemotePeerNotRespondingValue(t *testing.T) {
+	if ie.CauseRemotePeerNotResponding != 100 {
+		t.Fatalf("CauseRemotePeerNotResponding = %d; want 100", ie.CauseRemotePeerNotResponding)
+	}
+}

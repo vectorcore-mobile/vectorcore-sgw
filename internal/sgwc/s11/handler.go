@@ -51,6 +51,8 @@ type Handler struct {
 	cbS11          map[s11CreateBearerResponseKey]*pendingS11CreateBearer
 	cbProcFailures map[createBearerProcedureKey]*createBearerProcedureFailure
 
+	handovers handoverGates
+
 	dbCmdMu sync.Mutex
 	dbCmds  map[deleteBearerCommandPendingKey]deleteBearerCommandPending
 }
@@ -71,6 +73,7 @@ type s5cClient interface {
 	DeleteSession(ctx context.Context, sess *session.SGWSession) (uint8, error)
 	DeleteSessionFromS11(ctx context.Context, sess *session.SGWSession, req *message.DeleteSessionRequest) (uint8, error)
 	ModifyBearerFromS11(ctx context.Context, sess *session.SGWSession, req *message.ModifyBearerRequest) (uint8, error)
+	ModifyBearerForHandover(ctx context.Context, sess *session.SGWSession, s11Indication *ie.IE, modifiedEBIs []uint8, reports []*ie.IE) (uint8, error)
 	ReplyToPGW(pgwAddr *net.UDPAddr, raw []byte) error
 	AllocTEID() (uint32, error)
 	FreeTEID(teid uint32)
@@ -1087,6 +1090,12 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 	}
 	mmeTEID := defaultSess.MMEControlFTEID.TEID
 	mbEBIs := bearerContextEBIs(req.BearerContexts)
+	handover := req.Indication.HasHI()
+	if handover {
+		// Deferred first so it runs last: after the response is sent and the
+		// procedure is finished.
+		defer h.handovers.hold(h.sessionsOwningEBIs(hdr.TEID, mbEBIs, defaultSess))()
+	}
 	mbProc, ok := h.beginProcedure(defaultSess, mmeProcedureRequest(collision.ProcedureModifyBearer, addr, hdr.TEID, hdr.SequenceNumber, mbEBIs))
 	if !ok {
 		resp, _ := message.MarshalModifyBearerResponse(req, mmeTEID, ie.CauseRequestRejected)
@@ -1106,6 +1115,7 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 		sgwS1UFTEID bearer.FTEID // populated from bearer state after PFCP session exists
 	}
 	var results []mbResult
+	modifiedEBIs := make(map[*session.SGWSession][]uint8) // EBIs whose PFCP update succeeded
 
 	reportForwardTargets := h.secondaryRATReportTargetSessions(hdr.TEID, mbEBIs, defaultSess, h.nsaDCNRForwardSecondaryRATUsageReports(req))
 	requestedEBIs := make(map[uint8]bool, len(mbEBIs))
@@ -1250,6 +1260,27 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 			h.restoreSiblingBearersAfterModifyBearer(opCtx, sess, requestedEBIs, bearer.FTEID{TEID: fteid.TEID, IPv4: fteid.IPv4})
 		}
 		results = append(results, mbResult{ebi: ebi, cause: ie.CauseRequestAccepted, sgwS1UFTEID: sgwS1U})
+		modifiedEBIs[sess] = append(modifiedEBIs[sess], ebi)
+	}
+
+	// Non-3GPP handover: the eNB path is ready, so have the PGW switch downlink
+	// before answering the MME (TS 23.401 §5.3.2.1 steps 23a/23b, §5.10.2 13a/13b).
+	handoverCause := ie.CauseRequestAccepted
+	if handover {
+		var handled map[*session.SGWSession]bool
+		handoverCause, handled = h.forwardHandoverModifyBearer(opCtx, hdr, req, defaultSess, modifiedEBIs, reportForwardTargets)
+		remaining := make([]*session.SGWSession, 0, len(reportForwardTargets))
+		for _, sess := range reportForwardTargets {
+			if !handled[sess] {
+				remaining = append(remaining, sess)
+			}
+		}
+		reportForwardTargets = remaining
+	}
+	reportReqMsg := req
+	if handover && len(reportForwardTargets) > 0 {
+		// Reports only: do not signal a handover that could not be set up.
+		reportReqMsg = withoutHandoverIndication(req)
 	}
 
 	reportForwardCause := ie.CauseRequestAccepted
@@ -1272,12 +1303,10 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 			if reportForwardCause == ie.CauseRequestAccepted {
 				reportForwardCause = ie.CauseSystemFailure
 			}
-			if h.nsaMetrics != nil {
-				h.nsaMetrics.OnSecondaryRATUsageReportsForwarded(reportForwardSess.APN, ie.CauseSystemFailure, len(req.SecondaryRATUsageDataReports))
-			}
+			// Blocked before sending: not counted as forwarded.
 			continue
 		}
-		cause, err := h.s5c.ModifyBearerFromS11(opCtx, reportForwardSess, req)
+		cause, err := h.s5c.ModifyBearerFromS11(opCtx, reportForwardSess, reportReqMsg)
 		if err != nil {
 			h.log.Warn("S11: S5/S8-C Modify Bearer report forwarding failed",
 				"session_id", reportForwardSess.SessionID,
@@ -1341,6 +1370,12 @@ func (h *Handler) handleModifyBearerRequest(conn *transport.Conn, addr *net.UDPA
 	}
 	if len(results) == 0 && reportForwarded && reportForwardCause != ie.CauseRequestAccepted {
 		msgCause = reportForwardCause
+	}
+	if handoverCause != ie.CauseRequestAccepted {
+		// The PGW did not confirm the switch: send Cause only (TS 29.274 §6.1.1).
+		// The PFCP update is kept; the PGW may have applied the change.
+		msgCause = handoverCause
+		bcIEs = nil
 	}
 
 	// Include Recovery IE per TS 29.274 §7.2.0 on first contact with this MME.

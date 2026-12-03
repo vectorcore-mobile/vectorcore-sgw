@@ -296,6 +296,24 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 		return ie.CauseRequestAccepted, nil
 	}
 
+	return c.modifyBearer(ctx, sess, false, len(req.SecondaryRATUsageDataReports), func(seq uint32, recIE *ie.IE) ([]byte, error) {
+		return buildMBReq(sess, req, seq, recIE)
+	})
+}
+
+// ModifyBearerForHandover tells the PGW to switch downlink of a PDN connection
+// from non-3GPP access to the SGW, and returns the PGW's cause. modifiedEBIs are
+// the EBIs whose PFCP update succeeded; reports may be empty.
+func (c *Client) ModifyBearerForHandover(ctx context.Context, sess *session.SGWSession, s11Indication *ie.IE, modifiedEBIs []uint8, reports []*ie.IE) (uint8, error) {
+	if sess.PGWControlFTEID.TEID == 0 {
+		return 0, fmt.Errorf("session %s has no PGW S5/S8-C binding", sess.SessionID)
+	}
+	return c.modifyBearer(ctx, sess, true, len(reports), func(seq uint32, recIE *ie.IE) ([]byte, error) {
+		return buildHandoverMBReq(sess, s11Indication, modifiedEBIs, reports, seq, recIE)
+	})
+}
+
+func (c *Client) modifyBearer(ctx context.Context, sess *session.SGWSession, handover bool, reports int, build func(seq uint32, recIE *ie.IE) ([]byte, error)) (uint8, error) {
 	pgwIP4 := sess.PGWControlFTEID.IPv4.As4()
 	pgwAddr := &net.UDPAddr{
 		IP:   pgwIP4[:],
@@ -303,7 +321,7 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 	}
 	seq := c.conn.AllocSeq()
 	recIE := c.maybeRecoveryIE(pgwAddr)
-	raw, err := buildMBReq(sess, req, seq, recIE)
+	raw, err := build(seq, recIE)
 	if err != nil {
 		return 0, fmt.Errorf("build S5/S8-C MBReq: %w", err)
 	}
@@ -312,7 +330,8 @@ func (c *Client) ModifyBearerFromS11(ctx context.Context, sess *session.SGWSessi
 		"pgw", pgwAddr,
 		"pgw_s5c_teid", fmt.Sprintf("0x%08X", sess.PGWControlFTEID.TEID),
 		"seq", seq,
-		"secondary_rat_reports", len(req.SecondaryRATUsageDataReports),
+		"handover_indication", handover,
+		"secondary_rat_reports", reports,
 	)
 
 	respRaw, err := c.conn.Send(ctx, pgwAddr, raw)
@@ -615,8 +634,11 @@ func buildCSReq(s11req *message.CreateSessionRequest, sgwS5CTEID uint32, sgwIP n
 }
 
 // buildMBReq constructs a Modify Bearer Request for S5/S8-C. Phase 3 uses this
-// for Rel-15 Secondary RAT Usage Data Report forwarding while preserving bearer
-// contexts supplied by the MME.
+// for Rel-15 Secondary RAT Usage Data Report forwarding.
+//
+// The S11 Bearer Contexts are not copied: they carry the S1 eNodeB F-TEID, which
+// is S11-only (TS 29.274 Table 7.2.7-2), and Table 7.2.7-1 excludes Bearer
+// Contexts on S5/S8 for procedures without an SGW change.
 func buildMBReq(sess *session.SGWSession, req *message.ModifyBearerRequest, seq uint32, recIE *ie.IE) ([]byte, error) {
 	hdr := message.Header{
 		Version:        2,
@@ -625,12 +647,53 @@ func buildMBReq(sess *session.SGWSession, req *message.ModifyBearerRequest, seq 
 		TEID:           sess.PGWControlFTEID.TEID,
 		SequenceNumber: seq,
 	}
-	ies := make([]*ie.IE, 0, len(req.BearerContexts)+len(req.SecondaryRATUsageDataReports)+2)
-	ies = append(ies, req.BearerContexts...)
+	ies := make([]*ie.IE, 0, len(req.SecondaryRATUsageDataReports)+2)
 	ies = append(ies, req.SecondaryRATUsageDataReports...)
 	if req.Indication != nil {
 		ies = append(ies, req.Indication)
 	}
+	if recIE != nil {
+		ies = append(ies, recIE)
+	}
+	return message.Marshal(hdr, ies)
+}
+
+// buildHandoverMBReq constructs the S5/S8-C Modify Bearer Request that tells the
+// PGW to switch downlink from non-3GPP access to the SGW (TS 23.401 §5.3.2.1 step
+// 23a, §5.10.2 step 13a).
+//
+//   - Indication is built fresh: HI, plus CRSI if the MME set it. Other S11 flags
+//     are not passed on.
+//   - modifiedEBIs are the EBIs whose PFCP update succeeded. Those owned by sess
+//     get a Bearer Context with EBI and, if allocated, the S5/S8-U SGW F-TEID
+//     (instance 1, Table 7.2.7-2). The S1 eNodeB F-TEID is S11-only and not sent.
+//   - reports are the Secondary RAT Usage Data Reports to forward, if any.
+func buildHandoverMBReq(sess *session.SGWSession, s11Indication *ie.IE, modifiedEBIs []uint8, reports []*ie.IE, seq uint32, recIE *ie.IE) ([]byte, error) {
+	hdr := message.Header{
+		Version:        2,
+		HasTEID:        true,
+		MessageType:    message.MsgTypeModifyBearerRequest,
+		TEID:           sess.PGWControlFTEID.TEID,
+		SequenceNumber: seq,
+	}
+	flags := []uint8{ie.IndicationHI}
+	if s11Indication.HasCRSI() {
+		flags = append(flags, ie.IndicationCRSI)
+	}
+	ies := make([]*ie.IE, 0, len(modifiedEBIs)+len(reports)+2)
+	ies = append(ies, ie.NewIndication(flags...))
+	for _, ebi := range modifiedEBIs {
+		b := sess.GetBearer(ebi)
+		if b == nil {
+			continue
+		}
+		children := []*ie.IE{ie.NewEBI(ebi)}
+		if b.SGWS5UFTEID.TEID != 0 && b.SGWS5UFTEID.IPv4.IsValid() {
+			children = append(children, ie.NewFTEID(1, ie.IFTypeS5S8USGW, b.SGWS5UFTEID.TEID, b.SGWS5UFTEID.IPv4))
+		}
+		ies = append(ies, ie.NewBearerContext(0, children...))
+	}
+	ies = append(ies, reports...)
 	if recIE != nil {
 		ies = append(ies, recIE)
 	}
